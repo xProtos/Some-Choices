@@ -1,0 +1,118 @@
+# =============================================================================
+# STACK 3: Node.js/Express + MongoDB + Redis (+ mongo-express admin UI)
+# Coolify domains:
+#   api           -> https://api.yourdomain.com  (port 4000)
+#   mongo-express -> https://mongo.yourdomain.com (port 8081) [protect it!]
+#
+# Every service is hardened: pinned images, resource ceilings, log rotation,
+# no-new-privileges, and healthcheck-gated startup ordering.
+# =============================================================================
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-security: &default-security
+  security_opt:
+    - no-new-privileges:true
+
+services:
+
+  mongo:
+    image: mongo:7
+    restart: unless-stopped
+    <<: *default-security
+    logging: *default-logging
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_USER:-root}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_PASSWORD:?set in Coolify env}
+    volumes:
+      - mongo_data:/data/db
+    networks: [appnet]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+        reservations:
+          memory: 256M
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    <<: *default-security
+    logging: *default-logging
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?set in Coolify env}", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    volumes:
+      - redis_data:/data
+    networks: [appnet]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a $${REDIS_PASSWORD} ping | grep PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 320M
+
+  api:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    <<: *default-security
+    logging: *default-logging
+    init: true
+    environment:
+      NODE_ENV: production
+      PORT: 4000
+      MONGO_URL: mongodb://${MONGO_USER:-root}:${MONGO_PASSWORD}@mongo:27017/app?authSource=admin
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
+      JWT_SECRET: ${JWT_SECRET:?set in Coolify env}
+    expose: ["4000"]
+    depends_on:
+      mongo: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    networks: [appnet]
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+        reservations:
+          memory: 128M
+
+  mongo-express:
+    image: mongo-express:1.0.2
+    restart: unless-stopped
+    <<: *default-security
+    logging: *default-logging
+    environment:
+      ME_CONFIG_MONGODB_URL: mongodb://${MONGO_USER:-root}:${MONGO_PASSWORD}@mongo:27017/?authSource=admin
+      ME_CONFIG_BASICAUTH_USERNAME: ${ME_USER:-admin}
+      ME_CONFIG_BASICAUTH_PASSWORD: ${ME_PASSWORD:?set in Coolify env}
+      # Don't advertise the admin UI's own version / enable needless features
+      ME_CONFIG_OPTIONS_EDITORTHEME: default
+    expose: ["8081"]
+    depends_on:
+      mongo: { condition: service_healthy }
+    networks: [appnet]
+    deploy:
+      resources:
+        limits:
+          memory: 192M
+
+networks:
+  appnet:
+    driver: bridge
+
+volumes:
+  mongo_data:
+  redis_data:

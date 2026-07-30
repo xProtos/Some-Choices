@@ -1,0 +1,98 @@
+# =============================================================================
+# STACK 2: Classic LAMP - PHP 8.3 (Apache) + MariaDB + phpMyAdmin
+# Coolify domains:
+#   php        -> https://site.yourdomain.com   (port 80)
+#   phpmyadmin -> https://pma.yourdomain.com    (port 80)  [protect it! see README]
+#
+# Every service is hardened: pinned images, resource ceilings, log rotation,
+# no-new-privileges, and healthcheck-gated startup ordering.
+# =============================================================================
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-security: &default-security
+  security_opt:
+    - no-new-privileges:true
+
+services:
+
+  mariadb:
+    image: mariadb:11.4
+    restart: unless-stopped
+    <<: *default-security
+    logging: *default-logging
+    environment:
+      MARIADB_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD:?set in Coolify env}
+      MARIADB_DATABASE: ${MARIADB_DATABASE:-site}
+      MARIADB_USER: ${MARIADB_USER:-site}
+      MARIADB_PASSWORD: ${MARIADB_PASSWORD:?set in Coolify env}
+    volumes:
+      - mariadb_data:/var/lib/mysql
+    networks: [appnet]
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+        reservations:
+          memory: 256M
+
+  php:
+    build:
+      context: ./php
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    <<: *default-security
+    logging: *default-logging
+    init: true
+    environment:
+      DB_HOST: mariadb
+      DB_PORT: 3306
+      DB_NAME: ${MARIADB_DATABASE:-site}
+      DB_USER: ${MARIADB_USER:-site}
+      DB_PASSWORD: ${MARIADB_PASSWORD}
+    expose: ["80"]
+    depends_on:
+      mariadb: { condition: service_healthy }
+    networks: [appnet]
+    deploy:
+      resources:
+        limits:
+          memory: 384M
+        reservations:
+          memory: 128M
+
+  phpmyadmin:
+    image: phpmyadmin:5.2
+    restart: unless-stopped
+    <<: *default-security
+    logging: *default-logging
+    environment:
+      PMA_HOST: mariadb
+      PMA_ABSOLUTE_URI: ${PMA_ABSOLUTE_URI:-https://pma.yourdomain.com/}
+      UPLOAD_LIMIT: 64M
+      # Login with MARIADB_USER / MARIADB_PASSWORD (or root)
+    expose: ["80"]
+    depends_on:
+      mariadb: { condition: service_healthy }
+    networks: [appnet]
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+
+networks:
+  appnet:
+    driver: bridge
+
+volumes:
+  mariadb_data:

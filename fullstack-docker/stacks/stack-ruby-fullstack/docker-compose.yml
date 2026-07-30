@@ -1,0 +1,147 @@
+# =============================================================================
+# STACK 6: Ruby on Rails Full-Stack
+#   web     : Rails 7.2 + Puma (Hotwire assets)       -> port 3000
+#   worker  : Sidekiq (same image, different command)  [no public port]
+#   db      : PostgreSQL 16
+#   redis   : Redis 7 (Sidekiq queue + Rails cache)
+#
+# The web and worker share ONE built image (build once, run two roles) — the
+# Ruby equivalent of a single runtime. Coolify's Traefik terminates SSL and
+# routes your domain to the web service (port 3000).
+#   web -> https://app.yourdomain.com
+#
+# Frontend swaps: Hotwire (default) / React / Vue / Inertia — see rails/README.
+# Job swaps: Sidekiq (default, needs Redis) / Solid Queue (DB-backed).
+#
+# Every service is hardened: pinned images, resource ceilings, log rotation,
+# no-new-privileges, init PID 1, healthcheck-gated startup.
+# =============================================================================
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-security: &default-security
+  security_opt:
+    - no-new-privileges:true
+
+# Shared env for the two Rails roles (web + worker) — keeps them identical.
+x-rails-env: &rails-env
+  RAILS_ENV: production
+  RAILS_LOG_TO_STDOUT: "1"
+  RAILS_SERVE_STATIC_FILES: "1"
+  SECRET_KEY_BASE: ${SECRET_KEY_BASE:?generate with `rails secret` and set it}
+  DATABASE_URL: postgres://${POSTGRES_USER:-rails}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-rails_production}
+  REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+  WEB_CONCURRENCY: ${WEB_CONCURRENCY:-2}
+  RAILS_MAX_THREADS: ${RAILS_MAX_THREADS:-5}
+
+services:
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    <<: *default-security
+    logging: *default-logging
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-rails_production}
+      POSTGRES_USER: ${POSTGRES_USER:-rails}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in Coolify env}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    networks: [appnet]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+        reservations:
+          memory: 256M
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    <<: *default-security
+    logging: *default-logging
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?set in Coolify env}", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redis_data:/data
+    networks: [appnet]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a $${REDIS_PASSWORD} ping | grep PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 320M
+
+  web:
+    build:
+      context: ./rails
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    <<: *default-security
+    logging: *default-logging
+    init: true
+    environment:
+      <<: *rails-env
+    expose: ["3000"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    networks: [appnet]
+    # (Dockerfile CMD already runs Puma; entrypoint runs db:prepare for web)
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+        reservations:
+          memory: 256M
+
+  worker:
+    build:
+      context: ./rails
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    <<: *default-security
+    logging: *default-logging
+    init: true
+    environment:
+      <<: *rails-env
+    # Same image, Sidekiq role instead of Puma. No db:prepare (web owns that).
+    command: ["bundle", "exec", "sidekiq", "-C", "config/sidekiq.yml"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      web: { condition: service_started }
+    networks: [appnet]
+    healthcheck:
+      # Sidekiq has no HTTP port; check the process is alive.
+      test: ["CMD-SHELL", "pgrep -f sidekiq >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+        reservations:
+          memory: 128M
+
+networks:
+  appnet:
+    driver: bridge
+
+volumes:
+  pg_data:
+  redis_data:

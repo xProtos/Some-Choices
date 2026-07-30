@@ -1,0 +1,37 @@
+# =============================================================================
+# Representative Gemfile for the "Typical Modern Ruby Stack".
+# Replace with your real app's Gemfile (or scaffold — see rails/README.txt).
+# =============================================================================
+source "https://rubygems.org"
+
+ruby "3.3.6"
+
+# ---- Core framework & server ----
+gem "rails", "~> 7.2.0"
+gem "puma", "~> 6.4"            # app server
+gem "bootsnap", require: false  # faster boot
+
+# ---- Database & cache ----
+gem "pg", "~> 1.5"              # PostgreSQL (Active Record)
+gem "redis", "~> 5.3"
+
+# ---- Frontend: Hotwire (Turbo + Stimulus) ----
+gem "turbo-rails"
+gem "stimulus-rails"
+gem "propshaft"                 # modern asset pipeline
+# gem "importmap-rails"         # or bundle JS with jsbundling-rails
+
+# ---- Authentication ----
+gem "devise"                    # swap/add omniauth, jwt as needed
+
+# ---- Background jobs: Sidekiq ----
+gem "sidekiq", "~> 7.3"
+# gem "solid_queue"             # DB-backed alternative to Sidekiq/Redis
+
+group :development, :test do
+  gem "rspec-rails"
+  gem "factory_bot_rails"
+  gem "capybara"
+  gem "rubocop", require: false
+  gem "brakeman", require: false
+end

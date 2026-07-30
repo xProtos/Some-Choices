@@ -1,0 +1,64 @@
+# Environment files (never commit real secrets)
+.env
+*.env
+!.env.example
+
+# Build artifacts
+node_modules/
+dist/
+build/
+.next/
+out/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+vendor/bundle/
+staticfiles/
+coverage/
+
+# Dependency locks (commit these, but excluding for now to keep it flexible)
+# Uncomment to track lockfiles:
+# !package-lock.json
+# !pnpm-lock.yaml
+# !Gemfile.lock
+# !composer.lock
+# !go.sum
+
+# Runtime state
+tmp/
+logs/
+*.log
+*.pid
+*.seed
+*.pid.lock
+
+# IDE / Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Docker local state
+.dockerignore
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Test coverage
+htmlcov/
+.coverage
+.nyc_output/
+
+# Misc
+*.bak
+*.tmp
+*.cache

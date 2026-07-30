@@ -1,0 +1,247 @@
+# =============================================================================
+# Full stack: Next.js + Express + PHP + Python (FastAPI) + MariaDB
+# All services share one Docker network -> every app can reach MariaDB
+# at hostname "mariadb", port 3306.
+#
+# TWO MODES:
+#
+# 1) COOLIFY MODE (default - what you want)
+#    Deploy this repo as a "Docker Compose" resource in Coolify.
+#    Do NOT start the nginx/certbot services. Coolify's built-in Traefik
+#    proxy terminates SSL (Let's Encrypt) and routes domains to each
+#    service automatically. You just assign a domain per service in the
+#    Coolify UI (it uses the "expose"d port).
+#
+# 2) STANDALONE MODE (any plain VPS without Coolify)
+#    docker compose --profile standalone up -d
+#    This adds the nginx reverse proxy + certbot for SSL.
+#    See nginx/conf.d/*.conf and the README.
+#
+# Every service is hardened: pinned images, resource ceilings, log rotation,
+# no-new-privileges, init PID 1, and healthcheck-gated startup ordering.
+# =============================================================================
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-security: &default-security
+  security_opt:
+    - no-new-privileges:true
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # MariaDB - shared database for every app
+  # ---------------------------------------------------------------------------
+  mariadb:
+    image: mariadb:11.4
+    restart: unless-stopped
+    <<: *default-security
+    logging: *default-logging
+    environment:
+      MARIADB_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD:?set in .env / Coolify env}
+      MARIADB_DATABASE: ${MARIADB_DATABASE:-appdb}
+      MARIADB_USER: ${MARIADB_USER:-appuser}
+      MARIADB_PASSWORD: ${MARIADB_PASSWORD:?set in .env / Coolify env}
+    volumes:
+      - mariadb_data:/var/lib/mysql
+      # Optional: .sql files here run once on first boot (create extra DBs, tables)
+      - ./mariadb/initdb:/docker-entrypoint-initdb.d:ro
+    networks:
+      - appnet
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+        reservations:
+          memory: 256M
+    # NOTE: no "ports:" on purpose - DB is only reachable inside the Docker
+    # network. Never publish 3306 to the internet. If you need a GUI, use
+    # an SSH tunnel:  ssh -L 3306:localhost:3306 root@your-vps  + publish
+    # 127.0.0.1:3306:3306 temporarily.
+
+  # ---------------------------------------------------------------------------
+  # Next.js frontend  ->  internal port 3000
+  # ---------------------------------------------------------------------------
+  nextjs:
+    build:
+      context: ./nextjs
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    <<: *default-security
+    logging: *default-logging
+    init: true
+    environment:
+      NODE_ENV: production
+      # BFF pattern: the Next.js server talks to Express over the internal
+      # network - the browser never needs to know these URLs.
+      EXPRESS_API_URL: http://express:4000
+      PYTHON_API_URL: http://python:8000
+      DATABASE_URL: mysql://${MARIADB_USER:-appuser}:${MARIADB_PASSWORD}@mariadb:3306/${MARIADB_DATABASE:-appdb}
+    expose:
+      - "3000"
+    depends_on:
+      mariadb:
+        condition: service_healthy
+    networks:
+      - appnet
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+        reservations:
+          memory: 128M
+
+  # ---------------------------------------------------------------------------
+  # Node.js / Express API  ->  internal port 4000
+  # ---------------------------------------------------------------------------
+  express:
+    build:
+      context: ./express
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    <<: *default-security
+    logging: *default-logging
+    init: true
+    environment:
+      NODE_ENV: production
+      PORT: 4000
+      DB_HOST: mariadb
+      DB_PORT: 3306
+      DB_NAME: ${MARIADB_DATABASE:-appdb}
+      DB_USER: ${MARIADB_USER:-appuser}
+      DB_PASSWORD: ${MARIADB_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET:?set in .env / Coolify env}
+    expose:
+      - "4000"
+    depends_on:
+      mariadb:
+        condition: service_healthy
+    networks:
+      - appnet
+    deploy:
+      resources:
+        limits:
+          memory: 384M
+        reservations:
+          memory: 128M
+
+  # ---------------------------------------------------------------------------
+  # PHP (Apache + PHP 8.3)  ->  internal port 80
+  # ---------------------------------------------------------------------------
+  php:
+    build:
+      context: ./php
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    <<: *default-security
+    logging: *default-logging
+    init: true
+    environment:
+      DB_HOST: mariadb
+      DB_PORT: 3306
+      DB_NAME: ${MARIADB_DATABASE:-appdb}
+      DB_USER: ${MARIADB_USER:-appuser}
+      DB_PASSWORD: ${MARIADB_PASSWORD}
+    expose:
+      - "80"
+    depends_on:
+      mariadb:
+        condition: service_healthy
+    networks:
+      - appnet
+    deploy:
+      resources:
+        limits:
+          memory: 384M
+        reservations:
+          memory: 128M
+
+  # ---------------------------------------------------------------------------
+  # Python (FastAPI + uvicorn)  ->  internal port 8000
+  # ---------------------------------------------------------------------------
+  python:
+    build:
+      context: ./python
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    <<: *default-security
+    logging: *default-logging
+    init: true
+    environment:
+      DB_HOST: mariadb
+      DB_PORT: 3306
+      DB_NAME: ${MARIADB_DATABASE:-appdb}
+      DB_USER: ${MARIADB_USER:-appuser}
+      DB_PASSWORD: ${MARIADB_PASSWORD}
+      UVICORN_WORKERS: ${UVICORN_WORKERS:-2}
+    expose:
+      - "8000"
+    depends_on:
+      mariadb:
+        condition: service_healthy
+    networks:
+      - appnet
+    deploy:
+      resources:
+        limits:
+          memory: 384M
+        reservations:
+          memory: 128M
+
+  # ===========================================================================
+  # STANDALONE-ONLY SERVICES (skip these on Coolify!)
+  # Start with:  docker compose --profile standalone up -d
+  # ===========================================================================
+
+  # Nginx reverse proxy - terminates SSL, routes subdomains to services
+  nginx:
+    profiles: ["standalone"]
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    <<: *default-security
+    logging: *default-logging
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/conf.d:/etc/nginx/conf.d:ro
+      - certbot_certs:/etc/letsencrypt:ro
+      - certbot_www:/var/www/certbot:ro
+    depends_on:
+      - nextjs
+      - express
+      - php
+      - python
+    networks:
+      - appnet
+
+  # Certbot - issues/renews Let's Encrypt certificates
+  certbot:
+    profiles: ["standalone"]
+    image: certbot/certbot:latest
+    restart: unless-stopped
+    logging: *default-logging
+    volumes:
+      - certbot_certs:/etc/letsencrypt
+      - certbot_www:/var/www/certbot
+    # Renew check every 12h (certbot only renews when <30 days left)
+    entrypoint: /bin/sh -c 'trap exit TERM; while :; do certbot renew --webroot -w /var/www/certbot --quiet; sleep 12h & wait $${!}; done'
+
+networks:
+  appnet:
+    driver: bridge
+
+volumes:
+  mariadb_data:
+  certbot_certs:
+  certbot_www:

@@ -1,0 +1,163 @@
+# =============================================================================
+# STACK 5: Vue 3 Full-Stack Ecosystem
+#   Frontend : Vue 3 + Vite + Vue Router + Pinia + Tailwind + PrimeVue (nginx)
+#   Node API : Fastify + TypeScript   (the SINGLE Node runtime)
+#   PHP API  : Laravel 11 (Inertia-ready)
+#   Data     : PostgreSQL + Redis (self-hosted)
+#
+# Coolify domains (assign in the UI, it uses each service's exposed port):
+#   frontend -> https://app.yourdomain.com    (port 8080)
+#   node-api -> https://api.yourdomain.com     (port 4000)  [or keep internal]
+#   laravel  -> https://php.yourdomain.com      (port 80)    [or keep internal]
+#
+# Supabase / Firebase are drop-in BaaS alternatives to the in-stack Postgres —
+# just point DATABASE_URL / the frontend env at them and drop the db service.
+#
+# Every service is hardened: pinned images, resource ceilings, log rotation,
+# no-new-privileges, init PID 1, healthcheck-gated startup.
+# =============================================================================
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-security: &default-security
+  security_opt:
+    - no-new-privileges:true
+
+services:
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    <<: *default-security
+    logging: *default-logging
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-app}
+      POSTGRES_USER: ${POSTGRES_USER:-app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in Coolify env}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    networks: [appnet]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+        reservations:
+          memory: 256M
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    <<: *default-security
+    logging: *default-logging
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?set in Coolify env}", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    volumes:
+      - redis_data:/data
+    networks: [appnet]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a $${REDIS_PASSWORD} ping | grep PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 320M
+
+  node-api:
+    build:
+      context: ./node-api
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    <<: *default-security
+    logging: *default-logging
+    init: true
+    environment:
+      NODE_ENV: production
+      PORT: 4000
+      DATABASE_URL: postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-app}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
+      CORS_ORIGIN: ${CORS_ORIGIN:-https://app.yourdomain.com}
+    expose: ["4000"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    networks: [appnet]
+    deploy:
+      resources:
+        limits:
+          memory: 384M
+        reservations:
+          memory: 128M
+
+  laravel:
+    build:
+      context: ./laravel
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    <<: *default-security
+    logging: *default-logging
+    init: true
+    environment:
+      APP_ENV: production
+      APP_DEBUG: "false"
+      APP_KEY: ${LARAVEL_APP_KEY:?run `php artisan key:generate --show` and set it}
+      APP_URL: ${LARAVEL_APP_URL:-https://php.yourdomain.com}
+      # Laravel reads these individual DB_* vars (pgsql connection)
+      DB_CONNECTION: pgsql
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_DATABASE: ${POSTGRES_DB:-app}
+      DB_USERNAME: ${POSTGRES_USER:-app}
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+      REDIS_HOST: redis
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      REDIS_PORT: 6379
+      CACHE_STORE: redis
+      SESSION_DRIVER: redis
+    expose: ["80"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    networks: [appnet]
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+        reservations:
+          memory: 128M
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    <<: *default-security
+    logging: *default-logging
+    init: true
+    expose: ["8080"]
+    depends_on:
+      - node-api
+      - laravel
+    networks: [appnet]
+    deploy:
+      resources:
+        limits:
+          memory: 192M
+
+networks:
+  appnet:
+    driver: bridge
+
+volumes:
+  pg_data:
+  redis_data:
