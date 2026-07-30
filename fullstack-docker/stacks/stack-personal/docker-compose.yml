@@ -6,11 +6,13 @@
 #   express  : Express + Socket.IO + Redis (chat!)    api.yourdomain.com
 #   php      : PHP 8.3 + Apache                       php.yourdomain.com
 #   python   : FastAPI                                py.yourdomain.com
-#   pma      : phpMyAdmin -> EXTERNAL DB              pma.yourdomain.com
+#   pma      : phpMyAdmin -> postgres (see note)      pma.yourdomain.com
+#   postgres : PostgreSQL 16 (self-contained now!)
 #   redis    : internal cache + Socket.IO pub/sub
 #
-# DATABASE IS EXTERNAL by design: set DATABASE_URL (+ DB_KIND) in .env to
-# your managed Postgres or MariaDB. Nothing DB-shaped runs in this stack.
+# DATABASE NOW INCLUDED by default (Postgres). You can still point at an
+# external DB instead — just comment out the `postgres` service and set
+# DATABASE_URL in .env to your managed DB.
 #
 # Messenger foundation: Socket.IO relays ciphertext only — encrypt on-device
 # with libsodium (already in the express + vue + next package.json files).
@@ -27,6 +29,31 @@ x-security: &default-security
     - no-new-privileges:true
 
 services:
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    <<: *default-security
+    logging: *default-logging
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-app}
+      POSTGRES_USER: ${POSTGRES_USER:-app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    networks: [appnet]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+        reservations:
+          memory: 256M
 
   nginx:
     image: nginx:1.27-alpine
@@ -79,13 +106,14 @@ services:
     environment:
       NODE_ENV: production
       PORT: 4000
-      DB_KIND: ${DB_KIND:-postgres}
-      DATABASE_URL: ${DATABASE_URL:?point me at your external Postgres/MariaDB}
+      DB_KIND: postgres
+      DATABASE_URL: postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-app}
       REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
       JWT_SECRET: ${JWT_SECRET:?set me}
       CORS_ORIGIN: ${CORS_ORIGIN:-http://vue.localhost,http://next.localhost}
     expose: ["4000"]
     depends_on:
+      postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
     networks: [appnet]
     deploy:
@@ -130,12 +158,14 @@ services:
     logging: *default-logging
     init: true
     environment:
-      DB_HOST: ${EXTERNAL_DB_HOST:?host of your external DB}
-      DB_PORT: ${EXTERNAL_DB_PORT:-3306}
-      DB_NAME: ${EXTERNAL_DB_NAME:-app}
-      DB_USER: ${EXTERNAL_DB_USER:-app}
-      DB_PASSWORD: ${EXTERNAL_DB_PASSWORD:?set me}
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: ${POSTGRES_DB:-app}
+      DB_USER: ${POSTGRES_USER:-app}
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
     expose: ["80"]
+    depends_on:
+      postgres: { condition: service_healthy }
     networks: [appnet]
     deploy:
       resources:
@@ -149,29 +179,34 @@ services:
     logging: *default-logging
     init: true
     environment:
-      DB_HOST: ${EXTERNAL_DB_HOST}
-      DB_PORT: ${EXTERNAL_DB_PORT:-3306}
-      DB_NAME: ${EXTERNAL_DB_NAME:-app}
-      DB_USER: ${EXTERNAL_DB_USER:-app}
-      DB_PASSWORD: ${EXTERNAL_DB_PASSWORD}
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: ${POSTGRES_DB:-app}
+      DB_USER: ${POSTGRES_USER:-app}
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
     expose: ["8000"]
+    depends_on:
+      postgres: { condition: service_healthy }
     networks: [appnet]
     deploy:
       resources:
         limits:
           memory: 384M
 
+  # NOTE: phpMyAdmin only speaks MySQL/MariaDB, not Postgres.
+  # Swap for pgAdmin (Postgres GUI) or adminer (universal):
+  #   dpage/pgadmin4  (needs PGADMIN_DEFAULT_EMAIL + PASSWORD)
+  #   adminer         (simpler, works with both Postgres and MySQL)
   phpmyadmin:
-    image: phpmyadmin:5.2
+    image: adminer:4.8.1
     restart: unless-stopped
     <<: *default-security
     logging: *default-logging
     environment:
-      PMA_HOST: ${EXTERNAL_DB_HOST}
-      PMA_PORT: ${EXTERNAL_DB_PORT:-3306}
-      PMA_ABSOLUTE_URI: ${PMA_ABSOLUTE_URI:-http://pma.localhost/}
-      UPLOAD_LIMIT: 64M
-    expose: ["80"]
+      ADMINER_DEFAULT_SERVER: postgres
+    expose: ["8080"]
+    depends_on:
+      postgres: { condition: service_healthy }
     networks: [appnet]
     deploy:
       resources:
@@ -183,4 +218,5 @@ networks:
     driver: bridge
 
 volumes:
+  pg_data:
   redis_data:
